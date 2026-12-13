@@ -16,6 +16,11 @@ import warnings
 import os
 from pathlib import Path
 from .distributed import Distributed, extern_libs_hash, link_flagcx
+from .hcu_codegen_utils import (
+    adapt_buffer_rsrc_abi,
+    probe_clang_buffer_rsrc_width,
+    relax_readonly_barrier_vmcnt,
+)
 
 
 def get_min_dot_size(target: GPUTarget):
@@ -109,6 +114,12 @@ class HIPOptions:
     #    - none: use default scheduling latency which equal mmac1-ds5
     #    - see get_options_args() to get more options.
     sched_latency: str = 'none'
+    # Opt-in gfx938 scheduling controls:
+    # - allow_lds_cluster: omit -disable-cluster-lds-memops=true to permit paired ds_read_b128 + lgkmcnt(1).
+    # - relax_readonly_barrier_vmcnt: single-BB static proof relaxing pure read-only global_load_*
+    #   vmcnt(0) -> vmcnt(k) across s_barrier when destination VGPRs are untouched until the next vmcnt(0).
+    allow_lds_cluster: bool = False
+    relax_readonly_barrier_vmcnt: bool = False
 
     # wasp options
     wasp_enabled: bool = False
@@ -125,6 +136,13 @@ class HIPOptions:
         object.__setattr__(self, 'warp_size', warp_size)
         assert self.num_warps > 0 and (self.num_warps & (self.num_warps - 1)) == 0, \
             "num_warps must be a power of 2"
+
+        for opt_name in ("allow_lds_cluster", "relax_readonly_barrier_vmcnt"):
+            val = getattr(self, opt_name)
+            if type(val) is not bool:
+                raise ValueError(f"{opt_name} must be a bool")
+            if val and self.arch != "gfx938":
+                raise ValueError(f"{opt_name} requires gfx938")
 
         if (self.arch == 'gfx950') and (self.kpack != 1):
             warnings.warn(
@@ -395,7 +413,7 @@ class HIPBackend(BaseBackend):
             hcu.TARGET_TRIPLE,
             f"-mcpu={options.arch}:xnack-",
             "-mllvm=-check-valu-data-forward-hazards=0",
-            "-mllvm=-disable-cluster-lds-memops=true",
+            "" if options.allow_lds_cluster else "-mllvm=-disable-cluster-lds-memops=true",
             # Note: when register spill after ds_read_matrix, result is wrong for compiler backend. disable current.
             "-mllvm=-hcu-pre-emit-load-store-opt=false",
             "-mllvm=-vgpr-greedy-alloc-mode=local-wave" if options.wdra_enabled else "",
@@ -814,6 +832,18 @@ class HIPBackend(BaseBackend):
         use_dcc = (bool(metadata.get("hcu_tle_raw")) and dcc.is_file()
                    and "llvm.amdgcn.make.buffer.rsrc" not in kernel_ir)
         metadata["hcu_raw_dcc"] = use_dcc
+        if not use_dcc and "@llvm.amdgcn.make.buffer.rsrc." in kernel_ir:
+            target_width = probe_clang_buffer_rsrc_width(
+                HIPBackend.path_to_rocm_clang(),
+                target_triple=hcu.TARGET_TRIPLE,
+                arch=options.arch,
+            )
+            try:
+                kernel_ir, adapted_rsrc_calls = adapt_buffer_rsrc_abi(kernel_ir, target_width)
+            except ValueError as error:
+                raise HSACOError(f"HCU buffer.rsrc ABI adaptation failed: {error}") from error
+            if adapted_rsrc_calls:
+                metadata["hcu_adapted_buffer_rsrc_calls"] = adapted_rsrc_calls
         try:
             with tempfile.NamedTemporaryFile(mode='w', suffix=".ll", delete=False) as f:
                 llir_file = f.name
@@ -857,6 +887,9 @@ class HIPBackend(BaseBackend):
 
             with open(asm_file, "r") as fd_out:
                 amdgcn = fd_out.read()
+            if options.relax_readonly_barrier_vmcnt:
+                amdgcn, relaxed_sites = relax_readonly_barrier_vmcnt(amdgcn)
+                metadata["hcu_relaxed_barrier_vmcnt_sites"] = relaxed_sites
 
         except subprocess.CalledProcessError as e:
             print(f"Compilation failed: {e.stderr}")
