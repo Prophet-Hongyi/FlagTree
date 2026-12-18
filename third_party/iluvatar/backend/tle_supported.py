@@ -1,6 +1,17 @@
 TLE_SUPPORTED_PRIMITIVES = [
+    ## TLE-Raw
+    "raw.call",
+    "raw.call_smem",
+
+    ## TLE-Lite
+    "load",
     "extract_tile",
     "insert_tile",
+    "device_mesh",
+    "sharding",
+    "shard_id",
+    "distributed_barrier",
+    "remote",
     "cumsum",
     "pipe",
     "pipe.reader",
@@ -10,9 +21,13 @@ TLE_SUPPORTED_PRIMITIVES = [
     "pipe.writer.acquire",
     "pipe.writer.commit",
     "pipe.writer.close",
+
+    ## TLE-Struct GPU
+    "gpu.buffered_tensor.slot",
     "gpu.alloc",
     "gpu.copy",
     "gpu.local_ptr",
     "gpu.memory_space",
+    "gpu.set_layout",
     "gpu.warp_specialize",
 ]

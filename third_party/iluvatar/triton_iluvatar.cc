@@ -2,11 +2,18 @@
 #include "triton/Tools/LLVMWarningFilter.h"
 #ifdef __ILUVATAR_TLE__
 #include "Dialect.h"
+#include "iluvatar/tle_raw/include/DeferredRawSourceRegistry.h"
+#include "iluvatar/tle_raw/include/Passes.h"
+#include "mlir/Dialect/DLTI/DLTI.h"
 #endif
 // #include "cublas_instance.h"
 #include "TritonILUVATARGPUTransforms/Passes.h"
 
 #include "Dialect/TritonILUVATARGPU/IR/Dialect.h"
+#ifdef __FLAGTREE_COMMON_IR__
+#include "mlir-ext/Dialect/CommonIR/IR/CommonIRDialect.h"
+#include "tle/include/CommonIRToTTGIR/Passes.h"
+#endif
 #include "mlir/Pass/PassManager.h"
 #include "mlir/Target/LLVMIR/Dialect/NVVM/NVVMToLLVMIRTranslation.h"
 #include "passes.h"
@@ -59,7 +66,11 @@ namespace py = pybind11;
 
 #ifdef __ILUVATAR_TLE__
 void init_triton_iluvatar_tle_ir(py::module m);
+void init_triton_iluvatar_tle_raw_ir(py::module m);
+void init_triton_iluvatar_tle_llvm(py::module m);
 void init_triton_iluvatar_tle_passes(py::module m);
+void init_triton_iluvatar_tle_raw_passes(py::module m);
+void init_iluvatar_tle_raw_passes(py::module &&m);
 #endif
 
 static std::unique_ptr<llvm::TargetMachine>
@@ -153,7 +164,7 @@ std::string translateLLVMIRToILUVATAR(llvm::Module &module,
   // set data layout
   module.setDataLayout(machine->createDataLayout());
 
-  // Dump 加上 iluvatar 后端信息后的 llvm IR
+  // Dump LLVM IR after attaching Iluvatar backend metadata
   if (triton::tools::getBoolEnv("ILUIR_ENABLE_DUMP")) {
     llvm::dbgs()
         << "// -----// Iluvatar LLIR Dump after initialization //----- //\n"
@@ -239,7 +250,7 @@ std::string translateLLVMIRToILUVATAR(llvm::Module &module,
 
   mpm.run(module, mam);
 
-  // Dump 经过部分优化后的 llvm IR
+  // Dump LLVM IR after partial backend optimizations
   if (triton::tools::getBoolEnv("ILUIR_ENABLE_DUMP")) {
     llvm::dbgs()
         << "// -----// Iluvatar LLIR Dump before optimization //----- //\n"
@@ -252,7 +263,7 @@ std::string translateLLVMIRToILUVATAR(llvm::Module &module,
 
   pass.run(module);
 
-  // Dump 经过整个后端优化后的 llvm IR
+  // Dump LLVM IR after the full backend optimization pipeline
   if (triton::tools::getBoolEnv("ILUIR_ENABLE_DUMP")) {
     llvm::dbgs()
         << "// -----// Iluvatar LLIR Dump after optimization //----- //\n"
@@ -291,25 +302,17 @@ std::string translateLLVMIRToILUVATAR(llvm::Module &module,
   return cubin;
 }
 
-namespace mlir::triton::gpu {
-#define GEN_PASS_DECL_TRITONGPUACCELERATEMATMUL
-#include "triton/Dialect/TritonGPU/Transforms/Passes.h.inc"
-} // namespace mlir::triton::gpu
-
-static std::unique_ptr<mlir::Pass>
-createTritonGPUAccelerateMatmulWithSme(unsigned useSme) {
-  mlir::triton::gpu::TritonGPUAccelerateMatmulOptions options;
-  options.useSme = useSme;
-  return mlir::triton::gpu::createTritonGPUAccelerateMatmul(options);
-}
-
 void init_triton_iluvatar_passes_ttgpuir(py::module &&m) {
   using namespace mlir::triton;
-  m.def("add_to_llvmir",
-        [](mlir::PassManager &pm, const std::string &arch, bool ftz) {
-          pm.addPass(mlir::triton::createConvertTritonILUVATARGPUToLLVMPass(
-              arch, ftz));
-        });
+  m.def(
+      "add_to_llvmir",
+      [](mlir::PassManager &pm, const std::string &arch, bool ftz,
+         bool enableFPFusion) {
+        pm.addPass(mlir::triton::createConvertTritonILUVATARGPUToLLVMPass(
+            arch, ftz, enableFPFusion));
+      },
+      py::arg("pm"), py::arg("arch"), py::arg("ftz"),
+      py::arg("enable_fp_fusion") = true);
   // Lower ttg.warp_specialize to LLVM. On ivcore11 this uses a shared-memory
   // software-barrier workaround (no hardware named barrier / setmaxnreg).
   m.def("add_warp_specialize_to_llvm", [](mlir::PassManager &pm,
@@ -319,41 +322,120 @@ void init_triton_iluvatar_passes_ttgpuir(py::module &&m) {
   // iluvatar-specific passes
   ADD_PASS_WRAPPER_1("add_matmul_smeload",
                      mlir::createTritonILUVATARGPUSmeLoadPass, int);
+  ADD_PASS_WRAPPER_1("add_hoist_layout_conversions",
+                     mlir::createTritonILUVATARGPUHoistLayoutConversionsPass,
+                     int);
+  ADD_PASS_WRAPPER_0("add_reorder_instructions",
+                     mlir::createTritonILUVATARGPUReorderInstructionsPass);
   ADD_PASS_WRAPPER_0("add_optimize_epilogue",
                      mlir::createTritonILUVATARGPUOptimizeEpiloguePass);
   ADD_PASS_WRAPPER_0("add_mma_reduce_thread_locality",
                      mlir::createTritonILUVATARGPUMMAReduceThreadLocalityPass);
-  m.def("add_accelerate_matmul", [](mlir::PassManager &pm, unsigned useSme) {
-    pm.addPass(createTritonGPUAccelerateMatmulWithSme(useSme));
-  });
+  ADD_PASS_WRAPPER_0("add_chain_dot_krotate",
+                     mlir::createTritonILUVATARGPUChainDotKRotatePass);
+  ADD_PASS_WRAPPER_1("add_fa_pipeline",
+                     mlir::createTritonILUVATARGPUFAPipelinePass, int);
+  ADD_PASS_WRAPPER_0("add_update_async_wait_count",
+                     mlir::createTritonILUVATARGPUUpdateAsyncWaitCountPass);
+  ADD_PASS_WRAPPER_2("add_accelerate_matmul",
+                     mlir::createTritonILUVATARGPUAccelerateMatmulPass, int,
+                     unsigned);
 }
+
+#ifdef __ILUVATAR_TLE__
+static void setDeferredRawPendingSources(py::dict sources) {
+  mlir::triton::iluvatar::tle_raw::clearDeferredRawSourceRegistry();
+  for (auto item : sources) {
+    std::string key = py::cast<std::string>(item.first);
+    py::dict entry = py::cast<py::dict>(item.second);
+
+    mlir::triton::iluvatar::tle_raw::DeferredRawSourceEntry rawEntry;
+    rawEntry.sourceId = key;
+    rawEntry.regionDialect = entry["region_dialect"].cast<std::string>();
+    if (entry.contains("extern_func_name") &&
+        !entry["extern_func_name"].is_none()) {
+      rawEntry.externFuncName = entry["extern_func_name"].cast<std::string>();
+    }
+    rawEntry.source = entry["source"].cast<std::string>();
+    if (entry.contains("llvm_ir"))
+      rawEntry.llvmIr = entry["llvm_ir"].cast<std::string>();
+    if (entry.contains("hint"))
+      rawEntry.hint = entry["hint"].cast<std::string>();
+    mlir::triton::iluvatar::tle_raw::getDeferredRawSourceRegistry()[key] =
+        std::move(rawEntry);
+  }
+}
+
+void init_iluvatar_tle_raw_passes(py::module &&m) {
+  m.def("deferred_raw_materialize",
+        [](py::dict sources, mlir::PassManager &pm) {
+          setDeferredRawPendingSources(sources);
+          pm.addPass(mlir::createIluvatarMaterializeDeferredRaw());
+        });
+}
+#endif
+
+#ifdef __FLAGTREE_COMMON_IR__
+void init_triton_iluvatar_passes_commonir(py::module &&m) {
+  ADD_PASS_OPTION_WRAPPER_1("add_to_ttgir",
+                            mlir::triton::createTleCommonIRToTTGIR, bool);
+}
+#endif
 
 void init_triton_iluvatar(py::module &&m) {
 #ifdef __ILUVATAR_TLE__
   init_triton_iluvatar_tle_ir(m.def_submodule("ir"));
+  init_triton_iluvatar_tle_raw_ir(m.def_submodule("raw_ir"));
+  init_triton_iluvatar_tle_llvm(m.def_submodule("llvm"));
 #endif
 
   auto passes = m.def_submodule("passes");
   init_triton_iluvatar_passes_ttgpuir(passes.def_submodule("ttgpuir"));
 #ifdef __ILUVATAR_TLE__
-  init_triton_iluvatar_tle_passes(passes.def_submodule("tle"));
+  init_iluvatar_tle_raw_passes(passes.def_submodule("tle_raw"));
+  auto tle = m.def_submodule("tle");
+  init_triton_iluvatar_tle_passes(tle.def_submodule("passes"));
+  init_triton_iluvatar_tle_raw_passes(tle.def_submodule("raw_passes"));
+#endif
+#ifdef __FLAGTREE_COMMON_IR__
+  init_triton_iluvatar_passes_commonir(passes.def_submodule("commonir"));
 #endif
 
   m.attr("TARGET_TRIPLE") = "bi-iluvatar-ilurt";
   m.attr("CALLING_CONV_ILUVATAR_KERNEL") =
       (unsigned)llvm::CallingConv::ILUVATAR_KERNEL;
 
+  m.def("is_common_ir_enabled", []() {
+#ifdef __FLAGTREE_COMMON_IR__
+    return true;
+#else
+    return false;
+#endif
+  });
+
   // load dialects
   m.def("load_dialects", [](mlir::MLIRContext &context) {
     mlir::DialectRegistry registry;
     registry.insert<mlir::triton::iluvatargpu::TritonILUVATARGPUDialect>();
 #ifdef __ILUVATAR_TLE__
+    registry.insert<mlir::DLTIDialect>();
     mlir::triton::iluvatar_tle::registerDialects(registry);
+#endif
+#ifdef __FLAGTREE_COMMON_IR__
+    registry.insert<mlir::triton::tile::CommonIRDialect>();
 #endif
     mlir::registerNVVMDialectTranslation(registry);
     context.appendDialectRegistry(registry);
     context.loadAllAvailableDialects();
   });
+#ifdef __FLAGTREE_COMMON_IR__
+  m.def("load_tile_dialects", [](mlir::MLIRContext &context) {
+    mlir::DialectRegistry registry;
+    registry.insert<mlir::triton::tile::CommonIRDialect>();
+    context.appendDialectRegistry(registry);
+    context.loadAllAvailableDialects();
+  });
+#endif
 
   m.def("attach_target_triple", [](llvm::Module *module) {
     module->setTargetTriple(llvm::Triple("bi-iluvatar-ilurt"));
@@ -388,16 +470,6 @@ void init_triton_iluvatar(py::module &&m) {
         return std::move(bytes);
       },
       py::return_value_policy::take_ownership);
-
-  // Set short point option, this needs to be set before setting the data
-  // layout.
-  m.def("set_short_ptr", []() {
-    auto options = llvm::cl::getRegisteredOptions();
-    const char *flag = "nvptx-short-ptr";
-    auto *shortPtr = static_cast<llvm::cl::opt<bool> *>(options[flag]);
-    assert(shortPtr);
-    shortPtr->setValue(true);
-  });
 
   // TODO: could be done in python if we had a generic interface to set metadata
   m.def("set_nvvm_reflect_ftz", [](llvm::Module *mod) {

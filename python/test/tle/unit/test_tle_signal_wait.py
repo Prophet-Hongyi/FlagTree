@@ -7,6 +7,8 @@ import triton
 import triton.language as tl
 import triton.experimental.tle.language as tle
 
+DEVICE = tle.device_type
+
 LOCAL_WORLD_SIZE = int(os.environ.get("LOCAL_WORLD_SIZE", "2"))
 DEVICE_MESH = tle.device_mesh(tle.MeshConfig(device=LOCAL_WORLD_SIZE))
 
@@ -33,7 +35,7 @@ def _signal_wait_kernel(
             op=signal_op,
             space=signal_space,
             group_kind="block",
-            context_idx=0,
+            context_id=0,
         )
     tle.signal_wait(
         device_dptr,
@@ -41,7 +43,7 @@ def _signal_wait_kernel(
         wait_kind=wait_kind,
         target=target,
         group_kind="block",
-        context_idx=0,
+        context_id=0,
     )
     tl.store(result_ptr, local_rank + 1)
 
@@ -76,14 +78,15 @@ def _ir_verify(
             "inc": "flagcxDevSignalInc",
             "add": "flagcxDevSignalAdd",
         }[signal_op]
-        assert expected_signal_func in compiled.asm["ptx"]
+        assert expected_signal_func in compiled.asm.get("ptx", compiled.asm["llir"])
     assert "tle.signal_wait" in compiled.asm["ttgir"]
+    assert "context_id" in compiled.asm["ttgir"]
     expected_wait_func = {
         "signal": "flagcxDevWaitSignal",
         "shadow": "flagcxDevWaitSignalMeetShadow",
         "counter": "flagcxDevWaitCounter",
     }[wait_kind]
-    assert expected_wait_func in compiled.asm["ptx"]
+    assert expected_wait_func in compiled.asm.get("ptx", compiled.asm["llir"])
 
 
 def _runtime_verify(
@@ -112,7 +115,7 @@ def _runtime_verify(
         num_ctas=1,
         num_warps=4,
     )
-    torch.cuda.synchronize()
+    torch.get_device_module(DEVICE).synchronize()
 
     actual = result.item()
     expected = local_rank + 1
@@ -126,7 +129,7 @@ def _runtime_verify(
     passed = torch.tensor(
         int(actual == expected),
         dtype=torch.int32,
-        device="cuda",
+        device=DEVICE,
     )
     dist.all_reduce(passed, op=dist.ReduceOp.MIN)
     assert passed.item() == 1, (f"[Rank {rank}, local_rank={local_rank}] "
@@ -148,9 +151,8 @@ def _signal_wait_verifier_kernel(
     wait_kind: tl.constexpr,
     target: tl.constexpr,
 ):
-    tle.signal(device_dptr, peer, slot_id=0, op=signal_op, value=value, space="world", group_kind="block",
-               context_idx=0)
-    tle.signal_wait(device_dptr, slot_id=0, wait_kind=wait_kind, target=target, group_kind="block", context_idx=0)
+    tle.signal(device_dptr, peer, slot_id=0, op=signal_op, value=value, space="world", group_kind="block", context_id=0)
+    tle.signal_wait(device_dptr, slot_id=0, wait_kind=wait_kind, target=target, group_kind="block", context_id=0)
 
 
 def _verifier_verify(device_dptr, peer):
@@ -210,14 +212,14 @@ class TestSignalWait:
             f"local_world_size={LOCAL_WORLD_SIZE}",
             flush=True,
         )
-        with torch.cuda.use_mem_pool(mem_pool):
-            backing = torch.tensor([rank], dtype=torch.int32, device="cuda")
+        with torch.get_device_module(DEVICE).use_mem_pool(mem_pool):
+            backing = torch.tensor([rank], dtype=torch.int32, device=DEVICE)
 
         device_dptr = tle.create_dist_tensor(backing)
-        inter_node_result = torch.zeros(1, dtype=torch.int32, device="cuda")
-        world_result = torch.zeros(1, dtype=torch.int32, device="cuda")
-        counter_result = torch.zeros(1, dtype=torch.int32, device="cuda")
-        shadow_result = torch.zeros(1, dtype=torch.int32, device="cuda")
+        inter_node_result = torch.zeros(1, dtype=torch.int32, device=DEVICE)
+        world_result = torch.zeros(1, dtype=torch.int32, device=DEVICE)
+        counter_result = torch.zeros(1, dtype=torch.int32, device=DEVICE)
+        shadow_result = torch.zeros(1, dtype=torch.int32, device=DEVICE)
         try:
             phases = (
                 (

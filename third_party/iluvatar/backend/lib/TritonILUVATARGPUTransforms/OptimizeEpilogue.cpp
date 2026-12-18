@@ -21,8 +21,10 @@
  * SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
  */
 
+#include "Dialect/TritonILUVATARGPU/IR/CorexCapabilities.h"
 #include "TritonILUVATARGPUTransforms/Passes.h"
 #include "mlir/IR/PatternMatch.h"
+#include "mlir/Interfaces/LoopLikeInterface.h"
 #include "mlir/Pass/PassManager.h"
 #include "mlir/Support/LogicalResult.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
@@ -59,23 +61,67 @@ bool isOneOperandElementwiseOp(Operation *op) {
   return false;
 }
 
+// Bypassing shared memory only pays off if the mma tile can reach memory
+// coalesced, and the TCU tile puts its fast lane bits on the LAST tensor dim
+// (see iluvatarMmaTile: lane covers N first, then the low M offsets). So does
+// every tile chooseIluvatarStoreLayout derives from it, down to the register
+// bit it vectorizes on. A transposed epilogue -- e.g. col-major-S flash
+// attention, whose accumulator is O[d, m] but whose pointers are the row-major
+// O[m, d], making dim0 the contiguous one -- would therefore have adjacent
+// lanes writing addresses `rowStride` apart: one 2-byte transaction per
+// element.
+//
+// Coalescing dim0 instead is unreachable without shared memory. The layout that
+// does it disagrees with #mma about which warp owns which column, so
+// minimalCvtLayout keeps a `warp` out dimension and cvtNeedsWarpShuffle returns
+// false at its out-dim check, before it ever counts transpositions -- shuffles
+// cannot move data across warps, so no threshold would help. Nothing to win by
+// bypassing, then: leave the store on the generic #mma -> #blocked
+// shared-memory path, which does produce wide coalesced stores. Without this
+// guard the fp16 store degrades to per-element 2-byte writes.
+//
+// Ask getOrderForMemory, not getOrder: the latter reports register contiguity,
+// which says nothing about addresses once a thread holds a single element per
+// tile. A fully coalesced [128, 512] f32 store whose lanes and warps already
+// span all of dim1 has to spend its register bases repeating along dim0, so
+// getOrder answers [0, 1] and the guard would reject a store that is perfectly
+// contiguous. getOrderForMemory falls back to the thread order exactly in that
+// degenerate case.
+//
+// Only ask this of stores that really are the epilogue: see the caller.
+static bool storeMatchesMmaContiguity(RankedTensorType ptrType,
+                                      Attribute mmaEncoding) {
+  if (!isa<triton::gpu::IluvatarMmaEncodingAttr>(mmaEncoding))
+    return true;
+  auto order = triton::gpu::getOrderForMemory(ptrType);
+  if (order.empty())
+    return true;
+  return order.front() == ptrType.getRank() - 1;
+}
+
 // Tries to optimize oldStoreOp with v_permlane*_swap instruction when possible.
 // Returns null store op if not suitable.
 static triton::StoreOp
 usePermlaneSwapToOptimizeStore(PatternRewriter &rewriter, Value ptr, Value val,
-                               Value mask, triton::StoreOp oldStoreOp) {
+                               Value mask, triton::StoreOp oldStoreOp,
+                               unsigned contigDim) {
   auto ptrType = cast<RankedTensorType>(ptr.getType());
   auto valType = cast<RankedTensorType>(val.getType());
 
-  // Build a store-friendly layout: each thread holds 2 consecutive columns
-  // (-> 32-bit 2xfp16/bf16 global stores) AND adjacent lanes map to adjacent
-  // columns (coalesced). Relative to the TCU mma tile this needs 2 mixed
-  // register<->lane transpositions, lowered as a register-only multi-shuffle
-  // (prmt + slb.shfl, no shared-memory round-trip) thanks to the relaxed
-  // cvtNeedsWarpShuffle gate (<3) on Iluvatar. Coalescing is load-bearing:
-  // an uncoalesced 2-element layout regresses vs the blocked+SMEM baseline.
+  // Build a store-friendly layout: each thread holds 2 consecutive elements
+  // along the dim that is contiguous in memory (-> 32-bit 2xfp16/bf16 global
+  // stores) AND adjacent lanes map to adjacent positions along it (coalesced).
+  // The 16x32 tile differs from the TCU mma tile by exactly one mixed
+  // register<->lane transposition, so its convert clears the default
+  // cvtNeedsWarpShuffle gate (<2) and lowers to a register-only multi-shuffle
+  // (prmt + slb.shfl, no shared-memory round-trip). The single-16x16 fallback
+  // tile needs two and therefore does not clear that gate: it still gets the
+  // wide coalesced store, but pays a shared-memory round-trip for the convert.
+  // See the comments on iluvatarStoreTile2TCU. Coalescing is load-bearing: an
+  // uncoalesced 2-element layout regresses vs the blocked+SMEM baseline, and
+  // only reaching 32B instead of 64B per warp costs ~1.5% on fp16 matmul.
   std::optional<triton::LinearLayout> storeLL =
-      triton::gpu::chooseIluvatarStoreLayout(valType);
+      triton::gpu::chooseIluvatarStoreLayout(valType, contigDim);
   if (!storeLL)
     return nullptr;
 
@@ -117,7 +163,7 @@ usePermlaneSwapToOptimizeStore(PatternRewriter &rewriter, Value ptr, Value val,
 //
 // Store with xmma layout directly
 //
-// xmma layout is either MFMA or WMMA
+// xmma layout is Iluvatar MMA (TCU) encoding
 class BypassEpilogueSMEM : public mlir::OpRewritePattern<triton::StoreOp> {
 
 public:
@@ -127,6 +173,12 @@ public:
   matchAndRewrite(triton::StoreOp stOp,
                   mlir::PatternRewriter &rewriter) const override {
 
+#ifdef __ILUVATAR_TLE__
+    Attribute explicitEncoding;
+    if (failed(inferTleExplicitMemoryEncoding(stOp, explicitEncoding)) ||
+        explicitEncoding)
+      return failure();
+#endif
     Value ptr = stOp.getPtr();
     Value val = stOp.getValue();
     Value mask = stOp.getMask();
@@ -137,11 +189,28 @@ public:
         !isa<triton::gpu::BlockedEncodingAttr>(valType.getEncoding()))
       return mlir::failure();
 
+    // Storing straight from the mma layout is only worth it if it can still be
+    // vectorized, which needs the thread's consecutive element pair to sit on
+    // the dim that is contiguous in memory. Which one that is depends on the
+    // kernel -- dim1 for an ordinary row-major epilogue, dim0 for a transposed
+    // one -- and the coalescing pass already worked it out from the pointer's
+    // axis info and recorded it as the fastest dim of the blocked order.
+    auto ptrOrder =
+        cast<triton::gpu::BlockedEncodingAttr>(ptrType.getEncoding())
+            .getOrder();
+    if (ptrOrder.size() != 2)
+      return mlir::failure();
+    unsigned contigDim = ptrOrder[0];
+
     llvm::SmallVector<mlir::Operation *> chainedOps;
     while (true) {
       auto chainedOp = val.getDefiningOp();
       if (!chainedOp)
         return mlir::failure();
+#ifdef __ILUVATAR_TLE__
+      if (hasTleExplicitEncoding(chainedOp))
+        return failure();
+#endif
       if (llvm::isa<triton::gpu::ConvertLayoutOp>(chainedOp))
         break;
       if (!chainedOp->hasOneUse())
@@ -162,6 +231,30 @@ public:
 
     if (!cvtOp.getResult().hasOneUse())
       return mlir::failure();
+
+    // Settle this before the rewrite starts mutating the chain below, since by
+    // then bailing out is no longer an option.
+    //
+    // Sending the store back to the SMEM path is only a good deal on the way
+    // out of the kernel. A store inside a loop pays that round trip every
+    // iteration -- including the barrier pair, which serializes against the
+    // pipelined loads it shares the loop with -- and its scratch stays
+    // allocated for the whole kernel. Col-major-S flash attention hits this
+    // with its debug softmax mask: a [BLOCK_N, BLOCK_M] f32 store in the KV
+    // loop, whose 128KB of scratch on top of the epilogue's own put the kernel
+    // over the shared-memory limit.
+    bool inLoop =
+        static_cast<bool>(stOp->getParentOfType<LoopLikeOpInterface>());
+
+    if (!inLoop) {
+      bool vectorized = triton::gpu::chooseIluvatarStoreLayout(
+                            valType.cloneWithEncoding(encoding), contigDim)
+                            .has_value();
+      bool worthIt = valType.getElementTypeBitWidth() >= 32 &&
+                     storeMatchesMmaContiguity(ptrType, encoding);
+      if (!vectorized && !worthIt)
+        return mlir::failure();
+    }
 
     auto newEncoding =
         cast<RankedTensorType>(cvtOp.getSrc().getType()).getEncoding();
@@ -190,8 +283,8 @@ public:
       newMask = triton::gpu::ConvertLayoutOp::create(rewriter, mask.getLoc(),
                                                      newMaskType, mask);
     }
-    triton::StoreOp newStoreOp =
-        usePermlaneSwapToOptimizeStore(rewriter, newPtr, newVal, newMask, stOp);
+    triton::StoreOp newStoreOp = usePermlaneSwapToOptimizeStore(
+        rewriter, newPtr, newVal, newMask, stOp, contigDim);
     if (!newStoreOp) {
       newStoreOp =
           triton::StoreOp::create(rewriter, stOp.getLoc(), newPtr, newVal,

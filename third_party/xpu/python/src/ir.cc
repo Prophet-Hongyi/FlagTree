@@ -18,6 +18,7 @@
 #include "mlir/Dialect/LLVMIR/Transforms/InlinerInterfaceImpl.h"
 #include "mlir/Dialect/UB/IR/UBOps.h"
 #include "mlir/IR/Builders.h"
+#include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/Diagnostics.h"
 #include "mlir/IR/MLIRContext.h"
@@ -56,7 +57,7 @@ namespace ttng = triton::nvidia_gpu;
 
 // FlagTree XPU: attach the XPU memory-access hints (offset_state_policy /
 // mem_sync_mode) as generic discardable attributes on a freshly created
-// load/store op. These attributes carry the internal-Triton XPU performance
+// load/store op. These attributes carry the sync source's XPU performance
 // hints (continuous/discrete DMA, sync/async) WITHOUT adding any attribute to
 // the shared main-tree TritonOps.td/TritonAttrDefs.td (Q0a: no new main-tree
 // attr). The XPU CreateGM2LM pass reads `xpu.offset_state_policy` (already) and
@@ -416,9 +417,32 @@ void init_triton_ir(py::module &&m) {
       }))
       .def("printOpOnDiagnostic",
            [](MLIRContext &self, bool v) { self.printOpOnDiagnostic(v); })
-      .def("printStackTraceOnDiagnostic", [](MLIRContext &self, bool v) {
-        self.printStackTraceOnDiagnostic(v);
-      });
+      .def("printStackTraceOnDiagnostic",
+           [](MLIRContext &self, bool v) {
+             self.printStackTraceOnDiagnostic(v);
+           })
+      // Every registered op name, sorted, with its Elementwise answer. The
+      // completeness gate enumerates the dialect surface at RUNTIME (which
+      // ops exist and which carry the trait) instead of scanning tablegen,
+      // so a new shape op makes the gate red without anyone re-deriving the
+      // list. The trait is read off the RegisteredOperationName's interface
+      // (no op instance needed).
+      .def("get_registered_operation_names",
+           [](MLIRContext &self) -> std::vector<std::string> {
+             std::vector<std::string> names;
+             for (const RegisteredOperationName &n :
+                  self.getRegisteredOperations())
+               names.push_back(n.getStringRef().str());
+             return names;
+           })
+      .def("is_registered_operation_elementwise",
+           [](MLIRContext &self, const std::string &name) -> py::object {
+             for (const RegisteredOperationName &n :
+                  self.getRegisteredOperations())
+               if (n.getStringRef() == name)
+                 return py::bool_(n.hasTrait<OpTrait::Elementwise>());
+             return py::none();
+           });
 
   py::class_<SourceMgrDiagnosticHandler>(m, "source_mgr_diag",
                                          py::module_local())
@@ -476,12 +500,44 @@ void init_triton_ir(py::module &&m) {
              self.print(os);
              return os.str();
            })
-      .def("set_name", [](Location &self, std::string &name) {
-        mlir::StringAttr nameAttr =
-            mlir::StringAttr::get(self.getContext(), name);
-        mlir::NameLoc nameLoc = mlir::NameLoc::get(nameAttr, self);
-        self = dyn_cast<Location>(nameLoc);
-      });
+      .def("set_name",
+           [](Location &self, std::string &name) {
+             mlir::StringAttr nameAttr =
+                 mlir::StringAttr::get(self.getContext(), name);
+             mlir::NameLoc nameLoc = mlir::NameLoc::get(nameAttr, self);
+             self = dyn_cast<Location>(nameLoc);
+           })
+      .def("file_line_col",
+           [](Location &self)
+               -> std::optional<std::tuple<std::string, int, int>> {
+             // Peel wrappers (NameLoc, FusedLoc...) down to the innermost
+             // FileLineColLoc. The front end wraps the source position in a
+             // NameLoc whenever the value got a name, so the plain position
+             // is only reachable through this walk; None when there is none
+             // (UnknownLoc, and every kind that carries no position).
+             Location cur = self;
+             for (int depth = 0; depth < 8; ++depth) {
+               if (auto f = dyn_cast<FileLineColLoc>(cur))
+                 return std::make_tuple(std::string(f.getFilename().str()),
+                                        f.getLine(), f.getColumn());
+               if (auto n = dyn_cast<NameLoc>(cur)) {
+                 std::optional<Location> child = n.getChildLoc();
+                 if (!child)
+                   return std::nullopt;
+                 cur = *child;
+                 continue;
+               }
+               if (auto f = dyn_cast<FusedLoc>(cur)) {
+                 auto locs = f.getLocations();
+                 if (locs.empty())
+                   return std::nullopt;
+                 cur = locs[0];
+                 continue;
+               }
+               return std::nullopt;
+             }
+             return std::nullopt;
+           });
 
   py::class_<Value>(m, "value", py::module_local())
       .def(py::init<>())
@@ -699,6 +755,9 @@ void init_triton_ir(py::module &&m) {
              llvm::StringRef opName = self.getName().getStringRef();
              return opName.str();
            })
+      // The op's own loc, for the walk that reads positions off ops without
+      // results (``tt.func`` / ``tt.return`` / ``tt.store``).
+      .def("get_loc", [](Operation &self) { return self.getLoc(); })
       .def("get_num_operands", &Operation::getNumOperands)
       .def("get_operand", &Operation::getOperand)
       .def("get_num_results", &Operation::getNumResults)
@@ -719,6 +778,36 @@ void init_triton_ir(py::module &&m) {
              if (!ret)
                return py::none();
              return py::bool_(ret.getValue());
+           })
+      // Read-only twin of the ModuleOp one above (``ttg.num-warps``): the
+      // fact harvest walks a lowered module and reads per-op integer attrs
+      // (``tt.reduce``'s ``axis``) by position key, so the generic
+      // ``operation`` binding needs the same accessor.
+      .def("get_int_attr",
+           [](Operation &self, const std::string &name) -> py::object {
+             auto ret = self.getAttrOfType<IntegerAttr>(name);
+             if (!ret)
+               return py::none();
+             return py::int_(ret.getInt());
+           })
+      // Same for dense i32 array attrs (``tt.trans``'s ``order``), which
+      // IntegerAttr cannot cover.
+      .def("get_int_array_attr",
+           [](Operation &self, const std::string &name) -> py::object {
+             auto ret = self.getAttrOfType<DenseI32ArrayAttr>(name);
+             if (!ret)
+               return py::none();
+             return py::cast(std::vector<int>(ret.asArrayRef().begin(),
+                                              ret.asArrayRef().end()));
+           })
+      // The identity classification: an op the dialect declares Elementwise
+      // carries every operand's axes through. Deliberately NOT
+      // OpTrait::hasElementwiseMappableTraits, which demands the full four
+      // (Elementwise+Scalarizable+Vectorizable+Tensorizable) and would sort
+      // tt.extern_elementwise -- Elementwise only -- into "unclassified".
+      .def("is_elementwise",
+           [](Operation &self) {
+             return self.hasTrait<mlir::OpTrait::Elementwise>();
            })
       .def("get_flat_symbol_ref_attr",
            [](Operation &self, const std::string &name) -> py::object {
@@ -816,6 +905,32 @@ void init_triton_ir(py::module &&m) {
                return py::none();
              return py::int_(ret.getInt());
            })
+      // Every `(callee, source_id)` a `tle.raw` op in this module refers to.
+      //
+      // The raw ops (one dialect per cluster stack) name a
+      // payload by content-addressed id instead of carrying its text; a backend
+      // records these refs before the module is lowered to LLVM, then compiles
+      // and merges the payloads at the LLVM 19 stage (see
+      // triton/experimental/tle/raw/merge.py). Matching on the op name keeps
+      // this dialect-agnostic: the SDNN and cluster paths share the shape.
+      .def("get_raw_payload_refs",
+           [](ModuleOp &self)
+               -> std::vector<std::pair<std::string, std::string>> {
+             std::vector<std::pair<std::string, std::string>> refs;
+             self.walk([&](Operation *op) {
+               llvm::StringRef name = op->getName().getStringRef();
+               if (name != "txcn.raw" && name != "triton_xpu.raw" &&
+                   name != "sdnn.raw")
+                 return;
+               auto callee = op->getAttrOfType<StringAttr>("callee");
+               auto sourceId = op->getAttrOfType<StringAttr>("source_id");
+               if (!callee || !sourceId)
+                 return;
+               refs.emplace_back(callee.getValue().str(),
+                                 sourceId.getValue().str());
+             });
+             return refs;
+           })
       .def("get_tensordesc_metadata", getTensorDescMetadata)
       .def("create_location_snapshot",
            [](ModuleOp &self, const std::string &fileName) -> void {
@@ -892,6 +1007,66 @@ void init_triton_ir(py::module &&m) {
       .def("create_module",
            [](TritonOpBuilder &self) -> ModuleOp {
              return self.create<ModuleOp>();
+           })
+      .def("get_device_id",
+           [](TritonOpBuilder &self, Type resultTy,
+              std::optional<Value> comm) -> Value {
+             return self.create<triton::xpu::GetDeviceIdOp>(
+                 resultTy, comm.value_or(Value()));
+           })
+      .def("get_n_pes",
+           [](TritonOpBuilder &self, Type resultTy, Value comm) -> Value {
+             return self.create<triton::xpu::GetNumPesOp>(resultTy, comm);
+           })
+      .def("create_distributed_barrier",
+           [](TritonOpBuilder &self, Value comm, std::string kind,
+              int32_t coopKind, int32_t barrierIndex, int32_t order) {
+             auto &builder = self.getBuilder();
+             self.create<triton::xpu::DistributedBarrierOp>(
+                 comm, builder.getStringAttr(kind),
+                 builder.getI32IntegerAttr(coopKind),
+                 builder.getI32IntegerAttr(barrierIndex),
+                 builder.getI32IntegerAttr(order));
+           })
+      .def("create_device_init",
+           [](TritonOpBuilder &self, Value comm) {
+             self.create<triton::xpu::DeviceInitOp>(comm);
+           })
+      .def("create_signal",
+           [](TritonOpBuilder &self, Value comm, Value peer, Value slot,
+              std::optional<Value> addend, const std::string &signalKind,
+              int32_t teamKind, int32_t coopKind, int32_t contextId,
+              int32_t scope) {
+             auto &builder = self.getBuilder();
+             self.create<triton::xpu::SignalOp>(
+                 comm, peer, slot, addend.value_or(Value()),
+                 builder.getStringAttr(signalKind),
+                 builder.getI32IntegerAttr(teamKind),
+                 builder.getI32IntegerAttr(coopKind),
+                 builder.getI32IntegerAttr(contextId),
+                 builder.getI32IntegerAttr(scope));
+           })
+      .def("create_signal_wait",
+           [](TritonOpBuilder &self, Value comm, Value slot,
+              std::optional<Value> least, const std::string &waitKind,
+              int32_t coopKind, int32_t contextId, int32_t order) {
+             auto &builder = self.getBuilder();
+             self.create<triton::xpu::SignalWaitOp>(
+                 comm, slot, least.value_or(Value()),
+                 builder.getStringAttr(waitKind),
+                 builder.getI32IntegerAttr(coopKind),
+                 builder.getI32IntegerAttr(contextId),
+                 builder.getI32IntegerAttr(order));
+           })
+      .def("create_remote_pointers",
+           [](TritonOpBuilder &self, Type resultTy, Value memory, Value peer,
+              Value offset, int32_t elementBytes,
+              std::optional<Value> comm) -> Value {
+             auto &builder = self.getBuilder();
+             return self.create<triton::xpu::RemotePointerOp>(
+                 resultTy, memory, peer, offset,
+                 builder.getI32IntegerAttr(elementBytes),
+                 comm.value_or(Value()));
            })
       // insertion block/point
       .def("set_insertion_point_to_start",
@@ -1549,7 +1724,7 @@ void init_triton_ir(py::module &&m) {
            })
       // Input/Output
       // NOTE: flagtree_hints is a unified string attribute that replaces the
-      // internal triton's (offset_state, sync_mode) pair for load/store ops.
+      // the sync source's (offset_state, sync_mode) pair for load/store ops.
       // It is attached as an mlir::StringAttr on the op for backend-specific
       // optimizations (e.g. XPU async memory, offset continuity hints).
       .def(
@@ -2093,12 +2268,13 @@ void init_triton_ir(py::module &&m) {
             // into a plain `failure()` with no diagnostic. That is good for
             // users and terrible for debugging, so allow turning it off to get
             // the real signal (and a usable gdb backtrace / core file).
-            // FlagTree XPU: internal reads this via tools::getBoolEnv, but this
-            // vendored ir.cc compiles against the *main-tree* GetEnv.hpp (the
-            // XPU shadow header only takes effect in xpu-lib targets), whose
-            // whitelist does not carry this var -- reading it through
-            // getBoolEnv would trip assertIsRecognized. Read it directly with
-            // the same semantics (unset/false -> keep crash recovery on).
+            // FlagTree XPU: the sync source reads this via tools::getBoolEnv,
+            // but this vendored ir.cc compiles against the *main-tree*
+            // GetEnv.hpp (the XPU shadow header only takes effect in xpu-lib
+            // targets), whose whitelist does not carry this var -- reading it
+            // through getBoolEnv would trip assertIsRecognized. Read it
+            // directly with the same semantics (unset/false -> keep crash
+            // recovery on).
             bool crashRecovery = [] {
               const char *s = std::getenv("TRITON_DISABLE_CRASH_RECOVERY");
               std::string str(s ? s : "");

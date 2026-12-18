@@ -12,11 +12,7 @@ from typing import Any, Callable, Dict, Optional, Tuple, Type, Union, Iterable, 
 
 from .. import knobs, language
 from flagtree import _flagprism  # FlagPrism
-from .._C.libtriton import ir
-try:
-    from .._C.libtriton import gluon_ir
-except ImportError:
-    gluon_ir = None
+from .._C.libtriton import ir, gluon_ir
 from ..language import constexpr, str_to_ty, tensor, tuple as tl_tuple
 from ..language.core import _unwrap_if_constexpr, base_value, base_type
 # ideally we wouldn't need any runtime component
@@ -300,10 +296,6 @@ class CodeGenerator(ast.NodeVisitor):
         self.context = context
         self.is_gluon = is_gluon
         if is_gluon:
-            if gluon_ir is None:
-                raise RuntimeError("Gluon kernels are not supported in this build: the gluon_ir "
-                                   "bindings were not compiled. Rebuild with the cmake option "
-                                   "TRITON_BUILD_GLUON=ON to enable Gluon support.")
             from triton.experimental.gluon.language._semantic import GluonSemantic
             self.builder = gluon_ir.GluonOpBuilder(context)
             self.semantic = GluonSemantic(self.builder)
@@ -1158,14 +1150,7 @@ class CodeGenerator(ast.NodeVisitor):
         flatten = False
         warp_specialize = False
         disable_licm = False
-        # flagtree tle
-        try:
-            from ..experimental.tle import language as tle
-            tle_pipeline = tle.gpu.pipeline
-        except ImportError:
-            tle_pipeline = None
-
-        if IteratorClass in [language.range, tle_pipeline]:
+        if IteratorClass in [language.range]:
             iterator = IteratorClass(*iter_args, **iter_kwargs)
             # visit iterator arguments
             # note: only `range` iterator is supported now
@@ -1369,6 +1354,10 @@ class CodeGenerator(ast.NodeVisitor):
             if '_generator' in sig.parameters:
                 extra_kwargs['_generator'] = self
             try:
+                # Iluvatar: tle.pipe / tle.gpu.warp_specialize stay off unless
+                # ILU_ENABLE_TLE_PIPE_WS is set
+                from .experimental_pipe_ws import reject_if_disabled
+                reject_if_disabled(fn)
                 ret = fn(*args, **extra_kwargs, **kws)
                 # builtin functions return plain tuples for readability
                 if isinstance(ret, tuple):

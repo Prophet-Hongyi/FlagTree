@@ -19,5 +19,7 @@
 # SOFTWARE.
 
 from . import copy
+from . import layout
+from . import pipe
 
-__all__ = ["copy"]
+__all__ = ["copy", "layout", "pipe"]

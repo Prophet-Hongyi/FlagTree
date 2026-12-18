@@ -7,6 +7,8 @@ import triton
 import triton.language as tl
 import triton.experimental.tle.language as tle
 
+DEVICE = tle.device_type
+
 LOCAL_WORLD_SIZE = int(os.environ.get("LOCAL_WORLD_SIZE", "2"))
 DEVICE_MESH = tle.device_mesh(tle.MeshConfig(device=LOCAL_WORLD_SIZE))
 
@@ -29,7 +31,7 @@ def _signal_kernel(
         op="inc",
         space=signal_space,
         group_kind="block",
-        context_idx=0,
+        context_id=0,
     )
     tle.signal(
         device_dptr,
@@ -39,7 +41,7 @@ def _signal_kernel(
         op="add",
         space=signal_space,
         group_kind="block",
-        context_idx=1,
+        context_id=1,
     )
     tle.signal(
         device_dptr,
@@ -48,7 +50,7 @@ def _signal_kernel(
         op="inc",
         space="world",
         group_kind="block",
-        context_idx=0,
+        context_id=0,
     )
     tl.store(result_ptr, local_rank + 1)
 
@@ -66,8 +68,9 @@ def _ir_verify(result, device_dptr, peer, world_peer):
         num_warps=4,
     )
     assert "tle.signal" in compiled.asm["ttgir"]
-    assert "flagcxDevSignalInc" in compiled.asm["ptx"]
-    assert "flagcxDevSignalAdd" in compiled.asm["ptx"]
+    assert "context_id" in compiled.asm["ttgir"]
+    assert "flagcxDevSignalInc" in compiled.asm.get("ptx", compiled.asm["llir"])
+    assert "flagcxDevSignalAdd" in compiled.asm.get("ptx", compiled.asm["llir"])
 
 
 def _runtime_verify(result, device_dptr, peer, world_peer, nnodes, rank, local_rank):
@@ -82,7 +85,7 @@ def _runtime_verify(result, device_dptr, peer, world_peer, nnodes, rank, local_r
         num_ctas=1,
         num_warps=4,
     )
-    torch.cuda.synchronize()
+    torch.get_device_module(DEVICE).synchronize()
 
     actual = result.item()
     expected = local_rank + 1
@@ -93,7 +96,7 @@ def _runtime_verify(result, device_dptr, peer, world_peer, nnodes, rank, local_r
     passed = torch.tensor(
         int(actual == expected),
         dtype=torch.int32,
-        device="cuda",
+        device=DEVICE,
     )
     dist.all_reduce(passed, op=dist.ReduceOp.MIN)
     assert passed.item() == 1, (f"[Rank {rank}, local_rank={local_rank}] signal failed: "
@@ -126,11 +129,11 @@ class TestSignal:
             f"local_world_size={LOCAL_WORLD_SIZE}",
             flush=True,
         )
-        with torch.cuda.use_mem_pool(mem_pool):
-            backing = torch.tensor([rank], dtype=torch.int32, device="cuda")
+        with torch.get_device_module(DEVICE).use_mem_pool(mem_pool):
+            backing = torch.tensor([rank], dtype=torch.int32, device=DEVICE)
 
         device_dptr = tle.create_dist_tensor(backing)
-        result = torch.zeros(1, dtype=torch.int32, device="cuda")
+        result = torch.zeros(1, dtype=torch.int32, device=DEVICE)
         try:
             _ir_verify(result, device_dptr, peer, world_peer)
             _runtime_verify(result, device_dptr, peer, world_peer, nnodes, rank, local_rank)

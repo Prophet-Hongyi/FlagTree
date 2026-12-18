@@ -1,37 +1,37 @@
 # Triton 3.6 XPU TLE language module (FlagTree XPU overlay)
 #
-# Available: `raw` (tle.raw on the cluster path) and `gpu` (tle.gpu buffers and
-# continuous DMA copy). `dsa` and its `pipe` are stubs -- see dsa/__init__.py for
-# why the SDNN-backed surfaces cannot be built here.
+# Available: `raw` (tle.raw on the cluster path), `gpu` (tle.gpu buffers and
+# continuous DMA copy), and `dsa` with its `pipe` (SDNN-backed on-chip buffers).
 from . import dsa
 from . import gpu
 from . import raw
-from .dsa import _MESSAGE as _DSA_MESSAGE
+from .dsa.pipe import pipe
+from .distributed import (B, P, S, MeshConfig, ShardedTensor, ShardingSpec, _get_local_rank, device_mesh,
+                          distributed_barrier, init, make_sharded_tensor, n_pes, remote, sharding, shard_id, signal,
+                          signal_wait)
 
+__all__ = [
+    "gpu", "dsa", "pipe", "raw", "MeshConfig", "device_mesh", "B", "S", "P", "sharding", "ShardingSpec",
+    "ShardedTensor", "make_sharded_tensor", "distributed_barrier", "shard_id", "n_pes", "remote", "init", "signal",
+    "signal_wait"
+]
 
-def pipe(*args, **kwargs):
-    raise NotImplementedError(_DSA_MESSAGE.format(api="pipe"))
+from triton.backends.xpu.distributed import (clear_implicit_context, flagcx_rt_conf, register_implicit_context)
 
+if flagcx_rt_conf.is_available:
+    from . import communication
+    from .communication import get_mem_pool
 
-def device_mesh(*args, **kwargs):
-    raise NotImplementedError("tle.device_mesh is not implemented for the XPU TLE backend")
+    def create_dist_tensor(buf_tensor):
+        ctx = communication.create_dist_tensor(buf_tensor)
+        ctx.register_buffer(buf_tensor)
+        register_implicit_context(ctx)
+        return ctx
 
+    def cleanup_communicator():
+        try:
+            communication.cleanup_communicator()
+        finally:
+            clear_implicit_context()
 
-def distributed_barrier(*args, **kwargs):
-    raise NotImplementedError("tle.distributed_barrier is not implemented for the XPU TLE backend")
-
-
-def shard_id(*args, **kwargs):
-    raise NotImplementedError("tle.shard_id is not implemented for the XPU TLE backend")
-
-
-def remote(*args, **kwargs):
-    raise NotImplementedError("tle.remote is not implemented for the XPU TLE backend")
-
-
-for _fn in [pipe, device_mesh, distributed_barrier, shard_id, remote]:
-    _fn.__triton_builtin__ = True
-
-del _fn
-
-__all__ = ["gpu", "dsa", "pipe", "raw", "device_mesh", "distributed_barrier", "shard_id", "remote"]
+    __all__ += ["get_mem_pool", "create_dist_tensor", "cleanup_communicator"]

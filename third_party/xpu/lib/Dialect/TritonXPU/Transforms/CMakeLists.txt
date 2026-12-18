@@ -1,17 +1,21 @@
 add_triton_library(TritonXPUTransforms
+  AddDistributedParams.cpp
   Alloca.cpp
   AsyncLoadSchedule.cpp
   CoreTiling.cpp
   CreateGM2LM.cpp
   DtypeConvert.cpp
+  InsertDeviceInit.cpp
   Legalize.cpp
+  TLEDtypeConvert.cpp
   TLELegalize.cpp
   TLECoreTiling.cpp
+  TLESharedMemAlloc.cpp
+  TLEPipeline.cpp
   LoopGrid.cpp
   LoopInvariantStaging.cpp
   LowerPrint.cpp
   Mask.cpp
-  MaterializeDeferredRaw.cpp
   OffsetAnalysis.cpp
   ScalarAnalysis.cpp
   TileAnalysisPass.cpp

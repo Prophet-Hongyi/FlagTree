@@ -1,5 +1,7 @@
 import os
 import sys
+import math
+import statistics
 import hashlib
 import shutil
 import tempfile
@@ -7,18 +9,40 @@ import functools
 from typing import List
 from pathlib import Path
 
-# from third_party.xcn.backend.driver import library_dirs
-from triton.runtime.build import _build
-from triton.runtime.cache import get_cache_manager
+from triton._utils import find_paths_if, get_iterable_path
 from triton.backends.compiler import GPUTarget
 from triton.backends.driver import GPUDriver
+from triton.runtime.build import _build
+from triton.runtime.cache import get_cache_manager
+
+# Imported once here, not per launch. A `from ... import` inside the hot
+# XPULauncher.__call__ still calls builtins.__import__ every launch; in envs
+# that wrap __import__ (vllm/xpytorch import hooks) that costs ~11us/launch and
+# shows up as a big fixed per-call overhead on descriptor kernels (e.g.
+# block_diag's tle.gpu copy). Resolve the symbol at module load instead.
+try:
+    from triton.tools.tensor_descriptor import TensorDescriptor as _TensorDescriptor
+except Exception:
+    _TensorDescriptor = None
+
+# torch resolved once at module load, not per launch. `_get_current_xpu_device`
+# runs on every kernel launch; a per-call `import torch` there still calls
+# builtins.__import__ each time, which in envs that wrap __import__
+# (vllm/xpytorch import hooks) costs several us per launch and dominates small
+# multi-kernel ops (e.g. block_diag). Cache the module; fall back to a lazy
+# import only if torch was not importable at load (compile-only/smoke paths).
+try:
+    import torch as _torch
+except Exception:
+    _torch = None
 
 dirname = os.path.dirname(os.path.realpath(__file__))
 
 
 @functools.lru_cache(maxsize=None)
 def get_xpu_library_dirs(arch: int = -1):
-    # 因为这里是还没有进入到compile阶段的一个判定，然后xpu4及以上不走这个target，所以就暂时仍使用xpu3的头文件和链接库，之后会在compile阶段再次判定
+    # Runs before the compile stage pins the arch: xpu4+ never takes this target,
+    # so keep the xpu3 headers/libs here and re-check at compile time.
     if arch == -1:
         include_dir = [os.path.join(dirname, "xpu3", "include")]
         libdevice_dir = os.path.join(dirname, "xpu3", "lib")
@@ -542,19 +566,17 @@ def ty_to_cpp(ty):
     }[ty]
 
 
-def make_launcher(constants, signature, ids, metadata):
+def make_launcher(signature, metadata):
     xpu_arch = metadata.xpu_arch
     is_sdnn = metadata.is_sdnn
     ewtable = metadata.ewtable
     tensor_args = metadata.tensor_args
     kernel_name = metadata.name
 
-    # Triton 3.6 keeps constexpr parameters in the signature dict; they are not
-    # runtime arguments to the kernel ABI. The XPU LLVM kernel takes only the
-    # non-constexpr params; gridX/gridY/gridZ are appended by the LoopGrid pass
-    # and injected at device-launch time (see device/xpu3/launch.cpp), so they
-    # must NOT be passed via the python launcher either.
-    signature = {i: ty for i, ty in signature.items() if ty != "constexpr"}
+    # The launcher receives only flattened runtime parameters. Grid dimensions
+    # appended by LoopGrid are injected separately by xpuLaunchKernel.
+    if getattr(metadata, "flagcx_implicit_args", False):
+        signature = {0: "i64", 1: "i64", **{i + 2: ty for i, ty in enumerate(signature.values())}}
 
     # TensorDescType is lowered to a single ptr<1> in the LLVM kernel (no
     # multi-arg expansion). Map "tensordesc<...>" to a pointer type in the
@@ -586,11 +608,16 @@ def make_launcher(constants, signature, ids, metadata):
             rank = _tensordesc_rank(ty)
             expanded_signature[exp_idx] = ty  # base pointer (void*)
             exp_idx += 1
-            for _ in range(2 * rank):
-                expanded_signature[exp_idx] = "i64"  # handle shape, then strides
+            # Only SDNN keeps the tensor_descriptor_base_type handle group (no
+            # TensorDescType conversion in TritonSDNNToLLVM); the cluster path converts
+            # TensorDescType to a single ptr<1>, collapsing the handle group into the
+            # base pointer above -- unconditional expansion doubled the arg count (T-1).
+            if is_sdnn:
+                for _ in range(2 * rank):
+                    expanded_signature[exp_idx] = "i64"  # handle shape, then strides
+                    exp_idx += 1
+                expanded_signature[exp_idx] = "i1"  # padding == "nan"
                 exp_idx += 1
-            expanded_signature[exp_idx] = "i1"  # padding == "nan"
-            exp_idx += 1
             for _ in range(rank):
                 expanded_signature[exp_idx] = "i32"  # .shape
                 exp_idx += 1
@@ -768,6 +795,10 @@ typedef struct _DevicePtrInfo {{
 static inline DevicePtrInfo getPointer(PyObject *obj, int idx) {{
   DevicePtrInfo ptr_info;
   ptr_info.dev_ptr = 0;
+  // numel is only read for TE-scaled arguments (see generate_kernel_params),
+  // but both early returns below skip the tensor, so initialize it here rather
+  // than leaving the field indeterminate for them.
+  ptr_info.numel = 0;
   ptr_info.valid = true;
   if (PyLong_Check(obj)) {{
     ptr_info.dev_ptr = PyLong_AsVoidPtr(obj);
@@ -916,6 +947,11 @@ def _get_launcher_fn_name(src):
             or getattr(getattr(fn, 'fn', None), '__name__', None) or str(fn))
 
 
+# Read once: this sits on the launch path, where a `os.environ` lookup per call is
+# a measurable share of a small kernel's cost. Set it before the first launch.
+_PRINT_TRITON_FUNC = bool(int(os.environ.get("PRINT_TRITON_FUNC", 0)))
+
+
 def _print_triton_launcher_info(fn_name, signature, constants, args):
     """Print kernel launch info when PRINT_TRITON_FUNC env var is set.
     args layout: grid_0, grid_1, grid_2, stream, function, packed_metadata,
@@ -940,51 +976,68 @@ class XPULauncher(object):
         self._fn_name = _get_launcher_fn_name(src)
         self._signature = dict(src.signature) if hasattr(src, 'signature') else {}
         self._constants = dict(src.constants) if hasattr(src, 'constants') else {}
-        ids = {"ids_of_const_exprs": src.fn.constexprs if hasattr(src, "fn") else tuple()}
-        constants = src.constants if hasattr(src, "constants") else dict()
-
-        def cst_key(i):
-            if isinstance(i, str):
-                return src.fn.arg_names.index(i)
-            if isinstance(i, tuple):
-                assert len(i) == 1, f"unexpected nested constant key: {i}"
-                return i[0]
-            return i
-
-        constants = {cst_key(key): value for key, value in constants.items()}
-        signature = {cst_key(key): value for key, value in src.signature.items()}
-        src = make_launcher(constants, signature, ids, metadata)
+        # Use the same leaf order for the launcher signature and its values.
+        # A DistributedRtContext supplies its two handles through indexing.
+        arg_types = tuple(self._signature.values())
+        self._runtime_arg_paths = find_paths_if(arg_types, lambda _, ty: ty != "constexpr")
+        signature = {i: get_iterable_path(arg_types, path) for i, path in enumerate(self._runtime_arg_paths)}
+        # Must match make_launcher's descriptor expansion (T-1): the cluster (non-SDNN)
+        # path converts TensorDescType to a single ptr<1>, so only rank .shape (i32) +
+        # rank .strides (i64) follow the base pointer -- the old unconditional SDNN-style
+        # expansion doubled the args and zeroed the trailing grid params.
+        self._is_sdnn = bool(getattr(metadata, "is_sdnn", False))
+        self._implicit_dist = bool(getattr(metadata, "flagcx_implicit_args", False))
+        src = make_launcher(signature, metadata)
         mod = compile_module_from_src(src, "__triton_launcher_xpu", metadata.xpu_arch)
         self.launch = mod.launch
+        # Flat kernels with no descriptors or implicit handles can use the
+        # arguments directly. Nested tuples need the same leaf order as the ABI.
+        self._num_operands = len(arg_types)
+        self._can_launch_flat = (not self._implicit_dist
+                                 and self._runtime_arg_paths == [(i, ) for i in range(self._num_operands)]
+                                 and not any(ty.startswith("tensordesc") for ty in signature.values()))
 
     def __call__(self, *args):
-        if int(os.environ.get("PRINT_TRITON_FUNC", 0)):
+        if _PRINT_TRITON_FUNC:
             _print_triton_launcher_info(self._fn_name, self._signature, self._constants, args)
         # args = (gridX, gridY, gridZ, stream, function, metadata,
         #         launch_metadata, enter_hook, exit_hook, *bound_args)
         # Drop constexpr entries from bound_args: kernel ABI only takes
         # non-constexpr runtime params; gridX/Y/Z are injected by
         # xpuLaunchKernel itself (LoopGrid pass appended them as kernel args).
+        if self._can_launch_flat and len(args) == 9 + self._num_operands:
+            self.launch(*args)
+            return
+
         fixed = args[:9]
         kernel_args = args[9:]
-        filtered = [arg for arg, ty in zip(kernel_args, self._signature.values()) if ty != "constexpr"]
         # A TensorDescriptor expands to (4*rank + 2) flat arguments, matching
         # tensor_descriptor_type._flatten_ir: the handle group (base pointer,
         # shape and strides as i64, padding flag) followed by the Python-visible
         # `.shape` (i32) and `.strides` (i64) tuples.  Shape and strides are
         # therefore passed twice, with the same values.
-        from triton.tools.tensor_descriptor import TensorDescriptor
+        TensorDescriptor = _TensorDescriptor
         expanded = []
-        for arg in filtered:
-            if isinstance(arg, TensorDescriptor):
+        for path in self._runtime_arg_paths:
+            arg = kernel_args[path[0]] if len(path) == 1 else get_iterable_path(kernel_args, path)
+            if TensorDescriptor is not None and isinstance(arg, TensorDescriptor):
                 expanded.append(arg.base)  # tensor with data_ptr/numel
-                expanded.extend(arg.shape)  # handle shape, i64
-                expanded.extend(arg.strides)  # handle strides, i64
-                expanded.append(arg.padding == "nan")
+                # Must match make_launcher's expansion: only SDNN adds the handle group
+                # (i64 shape/strides + padding flag); on the cluster path it is already
+                # folded into the base pointer.
+                if self._is_sdnn:
+                    expanded.extend(arg.shape)  # handle shape, i64
+                    expanded.extend(arg.strides)  # handle strides, i64
+                    expanded.append(arg.padding == "nan")
                 expanded.extend(arg.shape)  # .shape, i32
                 expanded.extend(arg.strides)  # .strides, i64
             else:
                 expanded.append(arg)
+        if self._implicit_dist:
+            from triton.backends.xpu.distributed import get_implicit_context
+            ctx = get_implicit_context()
+            # Context indices are DevMem then DevComm. The kernel expects DevComm first.
+            expanded[:0] = [int(ctx[1]), int(ctx[0])]
         self.launch(*fixed, *expanded)
 
 
@@ -993,7 +1046,45 @@ def _xpu_utils_singleton():
     return XPUUtils()
 
 
+def make_flat_launcher(kernel, grid):
+    """Bind a compiled kernel to a grid; the result takes the kernel ABI directly,
+    skipping per-launch specialization/keying so a hot-loop caller pays almost no
+    Python overhead (ported from internal triton for FlagGems flat fast paths)."""
+    launch = kernel.run.launch  # C entry of the generated launcher
+    fn, packed_metadata = kernel.function, kernel.packed_metadata
+    grid_size = len(grid)
+    grid_0 = grid[0]
+    grid_1 = grid[1] if grid_size > 1 else 1
+    grid_2 = grid[2] if grid_size > 2 else 1
+
+    def flat_launch(stream, *operands):
+        launch(grid_0, grid_1, grid_2, stream, fn, packed_metadata, None, None, None, *operands)
+
+    return flat_launch
+
+
+class FlatLauncherCache:
+    """Bind compiled kernels once, launch them flat many times (per-device split).
+    `key` must cover everything the compiled kernel depends on (dtypes, constexprs,
+    grid). Mirrors internal triton's cache so FlagGems' `driver.active.flat_launchers`
+    fast path is available on FlagTree too."""
+
+    def __init__(self, drv):
+        self._driver = drv
+        self._entries = {}
+
+    def acquire(self, kernel_fn, key):
+        device = self._driver.get_current_device()
+        return self._entries.get((device, kernel_fn, key)), self._driver.get_current_stream(device)
+
+    def bind(self, kernel_fn, key, kernel, grid):
+        device = self._driver.get_current_device()
+        self._entries[(device, kernel_fn, key)] = make_flat_launcher(kernel, grid)
+
+
 class XPUDriver(GPUDriver):
+
+    make_flat_launcher = staticmethod(make_flat_launcher)
 
     def __init__(self):
         self.utils = _xpu_utils_singleton()
@@ -1008,6 +1099,7 @@ class XPUDriver(GPUDriver):
         # ==================== FLAGTREE XPU SYNC MARK ====================
         self.get_current_device = self._get_current_xpu_device
         self.set_current_device = self._set_current_xpu_device
+        self.flat_launchers = FlatLauncherCache(self)
 
     @staticmethod
     def _get_current_xpu_device():
@@ -1022,8 +1114,8 @@ class XPUDriver(GPUDriver):
         # of truth; keep the env var as a fallback for compile-only/smoke paths
         # with no usable torch device (the original reason for this override).
         try:
-            import torch
-            return int(torch.cuda.current_device())
+            t = _torch if _torch is not None else __import__("torch")
+            return int(t.cuda.current_device())
         except Exception:
             return int(os.environ.get("TRITON_XPU_DEVICE", os.environ.get("XPU_VISIBLE_DEVICE", "0")))
 
@@ -1052,7 +1144,20 @@ class XPUDriver(GPUDriver):
         device = self.get_current_device()
         arch = self.utils.get_device_properties(device)["device_model"]
         warp_size = 1  # we don't have warp
-        return GPUTarget("xpu", arch, warp_size)
+        # Backend string reported in GPUTarget, configurable for ecosystem
+        # compatibility:
+        #   default "cuda": this stack's torch presents the XPU under the
+        #       torch.cuda interface, and downstream projects (sglang / vLLM /
+        #       FlagGems-style kernels) key their device dispatch on
+        #       target.backend == "cuda".
+        #   TRITON_XPU_TARGET_BACKEND=xpu restores the pre-3.6-migration string
+        #       (Intel-xtriton heritage).
+        #   Any other string (e.g. "kunlun") is accepted too; XPUBackend
+        #       .supports_target accepts the configured string plus the
+        #       "cuda"/"xpu" aliases so kernels cached under any prior setting
+        #       still deserialize and route here.
+        backend_str = os.environ.get("TRITON_XPU_TARGET_BACKEND", "cuda")
+        return GPUTarget(backend_str, arch, warp_size)
 
     def map_python_to_cpp_type(self, ty: str) -> str:
         return ty_to_cpp(ty)
@@ -1078,8 +1183,7 @@ class XPUDriver(GPUDriver):
         return torch.cuda
 
     def get_benchmarker(self):
-        from triton.testing import do_bench
-        return do_bench
+        return _do_bench_wall_clock
 
     def get_empty_cache_for_benchmark(self):
         # torch_xmlir maps the XPU runtime onto torch.cuda.*; allocating with
@@ -1090,3 +1194,138 @@ class XPUDriver(GPUDriver):
 
     def clear_cache(self, cache):
         cache.zero_()
+
+
+# Ceiling on the warmup / repetition counts the benchmarker below will run.
+# `do_bench` sizes both from the estimate alone, so a bad estimate multiplies
+# straight through; this bounds the damage whatever the estimate says.
+_BENCH_MAX_ITERS = 1000
+
+
+def _bench_quantile(a, q):
+    n = len(a)
+    a = sorted(a)
+
+    def get_quantile(q_):
+        if not (0 <= q_ <= 1):
+            raise ValueError("Quantiles must be in the range [0, 1]")
+        point = q_ * (n - 1)
+        lower = math.floor(point)
+        upper = math.ceil(point)
+        t = point - lower
+        return (1 - t) * a[lower] + t * a[upper]
+
+    return [get_quantile(q_) for q_ in q]
+
+
+def _bench_summarize(times, quantiles, return_mode):
+    """Local copy of triton.testing's private ``_summarize_statistics``.
+
+    Importing a leading-underscore helper couples the XPU benchmarker to
+    upstream's internals; a rename would only surface as an ImportError on the
+    first autotune.  The behaviour here is the version this was copied from
+    (linear-interpolation quantiles, statistics.mean/median).
+    """
+    if quantiles is not None:
+        ret = _bench_quantile(times, quantiles)
+        if len(ret) == 1:
+            ret = ret[0]
+        return ret
+    if return_mode == "all":
+        return times
+    elif return_mode == "min":
+        return min(times)
+    elif return_mode == "max":
+        return max(times)
+    elif return_mode == "mean":
+        return statistics.mean(times)
+    elif return_mode == "median":
+        return statistics.median(times)
+
+
+def _do_bench_wall_clock(fn, warmup=25, rep=100, grad_to_none=None, quantiles=None, return_mode="mean"):
+    """`triton.testing.do_bench` with wall-clock timing instead of device events.
+
+    `triton.testing.do_bench` sizes its repetition count from an estimate taken
+    with device events.  On this stack `get_device_interface()` hands back
+    torch_xmlir's `torch.cuda` shim, and that shim's `Event.elapsed_time()`
+    reports 0 for kernels that have already completed, so the estimate comes
+    out as 0, the 1e-3 ms floor in `testing.py` turns it into 1e-3, and
+    `n_repeat = int(100 / 1e-3)` becomes 100_000 -- 125k launches per autotune
+    config.  Measured cost: FlagGems `fractional_max_pool3d` needs ~2 h per
+    autotune key, six configs, which reads as a compiler hang.
+
+    Wall clock does not go through the shim, so the estimate is real.  Each
+    repetition is timed between two synchronizes: with a single synchronize at
+    the end the loop would only measure how fast the host can enqueue, and the
+    quantiles autotuning asks for need per-repetition samples anyway.  A
+    synchronize per repetition costs little next to any kernel large enough for
+    its timing to matter.
+
+    Set TRITON_XPU_BENCH_USE_EVENTS=1 to get the upstream implementation back,
+    e.g. once the shim returns real elapsed times.
+    """
+    assert return_mode in ["min", "max", "mean", "median", "all"]
+
+    if os.getenv("TRITON_XPU_BENCH_USE_EVENTS", "0") == "1":
+        from triton.testing import do_bench
+        return do_bench(fn, warmup=warmup, rep=rep, grad_to_none=grad_to_none, quantiles=quantiles,
+                        return_mode=return_mode)
+
+    import time
+
+    from triton.runtime import driver
+
+    active = driver.active
+    di = active.get_device_interface()
+
+    fn()
+    di.synchronize()
+
+    cache = active.get_empty_cache_for_benchmark()
+
+    def once():
+        if grad_to_none is not None:
+            for x in grad_to_none:
+                x.grad = None
+        # Clear the L2 cache before each run, as the upstream implementation does.
+        active.clear_cache(cache)
+        fn()
+
+    # Estimate on wall clock.  The first batch is untimed warmup: it pays for
+    # the JIT of any lazily-built launch path, which would otherwise land in
+    # the estimate below.
+    for _ in range(5):
+        once()
+    di.synchronize()
+
+    start = time.perf_counter()
+    for _ in range(5):
+        once()
+    di.synchronize()
+    estimate_ms = (time.perf_counter() - start) * 1000.0 / 5
+    # Keep the upstream floor so a genuinely free closure does not divide by zero.
+    estimate_ms = max(estimate_ms, 1e-3)
+
+    n_warmup = min(max(1, int(warmup / estimate_ms)), _BENCH_MAX_ITERS)
+    n_repeat = min(max(1, int(rep / estimate_ms)), _BENCH_MAX_ITERS)
+
+    for _ in range(n_warmup):
+        once()
+
+    times = []
+    for _ in range(n_repeat):
+        # Upstream do_bench flushes the L2 cache before start_event.record(),
+        # so the flush is not part of the sample; keep the same boundary here.
+        # The synchronize makes the start time the first instruction of fn.
+        if grad_to_none is not None:
+            for x in grad_to_none:
+                x.grad = None
+        active.clear_cache(cache)
+        di.synchronize()
+        start = time.perf_counter()
+        fn()
+        di.synchronize()
+        times.append((time.perf_counter() - start) * 1000.0)
+
+    return _bench_summarize(times, quantiles, return_mode)
